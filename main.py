@@ -33,7 +33,11 @@ async def stream(url: str, request: Request):
     if parsed.scheme != "https" or parsed.hostname not in ALLOWED_HOSTS:
         raise HTTPException(400, "Unsupported audio host")
 
-    headers = {}
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Referer": "https://ru.hitmox.com/"
+    }
+
     if request.headers.get("range"):
         headers["Range"] = request.headers["range"]
 
@@ -49,9 +53,18 @@ async def stream(url: str, request: Request):
         )
 
         if upstream.status_code not in (200, 206):
+            error_status = upstream.status_code
+            error_body = (
+                await upstream.aread()
+            )[:500].decode("utf-8", errors="replace")
+
             await upstream.aclose()
             await client.aclose()
-            raise HTTPException(upstream.status_code, "Audio source error")
+
+            raise HTTPException(
+                error_status,
+                f"Upstream status: {error_status}; body: {error_body}"
+            )
 
         response_headers = {}
 
