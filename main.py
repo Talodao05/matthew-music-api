@@ -1,8 +1,16 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse, JSONResponse
+
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import StreamingResponse
+from urllib.parse import urlparse
 import httpx
 
 app = FastAPI()
+
+ALLOWED_HOSTS = {
+    "ru.hitmox.com",
+    "hitmox.com",
+    "s1.deliciouspeaches.com",
+}
 
 @app.get("/")
 def home():
@@ -10,27 +18,73 @@ def home():
 
 @app.get("/search")
 async def search(q: str, limit: int = 10):
-    url = "https://bakha.me/hitmoz/search"
     async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
-        response = await client.get(url, params={"q": q, "limit": limit})
-        return JSONResponse(
-            content=response.json(),
-            status_code=response.status_code
+        response = await client.get(
+            "https://bakha.me/hitmoz/search",
+            params={"q": q, "limit": limit}
         )
+        response.raise_for_status()
+        return response.json()
 
 @app.get("/stream")
 async def stream(url: str, request: Request):
+    parsed = urlparse(url)
+
+    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_HOSTS:
+        raise HTTPException(400, "Unsupported audio host")
+
     headers = {}
     if request.headers.get("range"):
         headers["Range"] = request.headers["range"]
 
-    async def generate():
-        async with httpx.AsyncClient(follow_redirects=True, timeout=None) as client:
-            async with client.stream("GET", url, headers=headers) as response:
-                async for chunk in response.aiter_bytes():
-                    yield chunk
-
-    return StreamingResponse(
-        generate(),
-        media_type="audio/mpeg"
+    client = httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=None
     )
+
+    try:
+        upstream = await client.send(
+            client.build_request("GET", url, headers=headers),
+            stream=True
+        )
+
+        if upstream.status_code not in (200, 206):
+            await upstream.aclose()
+            await client.aclose()
+            raise HTTPException(upstream.status_code, "Audio source error")
+
+        response_headers = {}
+
+        for name in (
+            "content-length",
+            "content-range",
+            "accept-ranges",
+        ):
+            value = upstream.headers.get(name)
+            if value:
+                response_headers[name] = value
+
+        media_type = upstream.headers.get(
+            "content-type", "audio/mpeg"
+        )
+
+        async def generate():
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+            finally:
+                await upstream.aclose()
+                await client.aclose()
+
+        return StreamingResponse(
+            generate(),
+            status_code=upstream.status_code,
+            media_type=media_type,
+            headers=response_headers
+        )
+
+    except HTTPException:
+        raise
+    except Exception as error:
+        await client.aclose()
+        raise HTTPException(502, str(error))
