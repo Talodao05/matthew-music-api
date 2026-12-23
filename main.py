@@ -168,8 +168,12 @@ async def soundcloud_stream(track_id: int, request: Request):
         if not stream_url:
             raise HTTPException(403, "This SoundCloud track cannot be played here")
 
+        range_header = request.headers.get("range")
+        initial_headers = dict(auth_headers)
+        if range_header:
+            initial_headers["Range"] = range_header
         resolved = await client.send(
-            client.build_request("GET", stream_url, headers=auth_headers),
+            client.build_request("GET", stream_url, headers=initial_headers),
             stream=True,
         )
         content_type = resolved.headers.get("content-type", "")
