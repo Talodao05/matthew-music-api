@@ -154,20 +154,46 @@ async def ligaudio_search(q: str, limit: int = 24):
                 try:
                     page = await browser.new_page(locale="ru-RU")
                     await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
-                    await page.locator(".item").first.wait_for(timeout=30_000)
-                    rows = await page.locator(".item").evaluate_all(
-                        """items => items.map(item => {
-                            const play = item.querySelector('a.play');
-                            const download = item.querySelector('a.down');
+                    await page.locator('a[href*="storage"][href$=".mp3"]').first.wait_for(timeout=30_000)
+                    rows = await page.locator('a[href*="storage"][href$=".mp3"]').evaluate_all(
+                        """links => links.map(link => {
+                            const href = link.href;
+                            const label = link.getAttribute('title')
+                                || link.getAttribute('aria-label')
+                                || link.textContent?.trim()
+                                || '';
+                            const clean = label
+                                .replace(/^.*?[«“"]/, '')
+                                .replace(/[»”"]\\s*$/, '')
+                                .trim();
+                            const filename = decodeURIComponent(
+                                new URL(href).pathname.split('/').pop() || ''
+                            ).replace(/\\.mp3(?:\\?.*)?$/i, '');
+                            const parts = (clean || filename).split(/\\s+[—–-]\\s+/);
+                            const artist = parts.length > 1 ? parts.shift().trim() : '';
+                            const title = parts.join(' — ').trim() || filename || clean;
+                            let duration = '';
+                            let cover = '';
+                            let node = link;
+                            for (let depth = 0; depth < 6 && node; depth += 1, node = node.parentElement) {
+                                const text = node.innerText || '';
+                                if (!duration) {
+                                    const match = text.match(/\\b\\d{1,2}:\\d{2}\\b/);
+                                    if (match) duration = match[0];
+                                }
+                                if (!cover) {
+                                    cover = node.querySelector('img')?.getAttribute('src') || '';
+                                }
+                                if (text.includes(title) && duration) break;
+                            }
                             return {
-                                id: item.id || '',
-                                title: item.querySelector('[itemprop="name"]')?.textContent?.trim() || '',
-                                artist: item.querySelector('.autor')?.textContent?.trim() || '',
-                                duration: item.querySelector('.d')?.textContent?.trim()
-                                    || item.querySelector('[itemprop="duration"]')?.getAttribute('content') || '',
-                                cover: item.querySelector('img')?.getAttribute('src') || '',
-                                stream: play?.getAttribute('data-audio') || '',
-                                download: download?.getAttribute('href') || ''
+                                id: href,
+                                title,
+                                artist: artist || 'Ligaudio',
+                                duration,
+                                cover,
+                                stream: href,
+                                download: href
                             };
                         })"""
                     )
@@ -196,7 +222,7 @@ async def ligaudio_search(q: str, limit: int = 24):
             "title": title,
             "artist": item.get("artist") or "Ligaudio",
             "seconds": ligaudio_duration(item.get("duration")),
-            "cover": urljoin(page_url, item.get("cover") or ""),
+            "cover": urljoin(page_url, item["cover"]) if item.get("cover") else "",
             "stream": media_url,
             "download": media_url,
             "link": url,
