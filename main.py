@@ -3,9 +3,9 @@ import json
 import os
 import re
 from urllib.parse import quote, urljoin, urlparse
-from html.parser import HTMLParser
 
 import httpx
+from playwright.async_api import async_playwright
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -120,69 +120,6 @@ async def hitmos_search(q: str, limit: int = 24):
 
 
 
-class LigaudioParser(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.items = []
-        self.current = None
-        self.item_depth = 0
-        self.capture = None
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        classes = set((attrs.get("class") or "").split())
-        if tag == "div" and "item" in classes and self.current is None:
-            self.current = {
-                "id": attrs.get("id") or "",
-                "title": "",
-                "artist_parts": [],
-                "duration": "",
-                "cover": "",
-            }
-            self.item_depth = 1
-            return
-        if self.current is None:
-            return
-        if tag == "div":
-            self.item_depth += 1
-        if tag == "a" and "down" in classes:
-            self.current["url"] = attrs.get("href") or ""
-        elif tag == "img" and not self.current["cover"]:
-            self.current["cover"] = attrs.get("src") or ""
-        elif tag == "span" and attrs.get("itemprop") == "name":
-            self.capture = "title"
-        elif tag == "span" and "autor" in classes:
-            self.capture = "artist"
-        elif tag == "span" and "d" in classes:
-            self.capture = "duration"
-        elif tag == "meta" and attrs.get("itemprop") == "duration":
-            self.current["duration"] = attrs.get("content") or ""
-
-    def handle_data(self, data):
-        if self.current is None or not self.capture:
-            return
-        if self.capture == "artist":
-            self.current["artist_parts"].append(data)
-        elif self.capture == "title":
-            self.current["title"] += data
-        elif self.capture == "duration":
-            self.current["duration"] = data.strip()
-
-    def handle_endtag(self, tag):
-        if self.current is None:
-            self.capture = None
-            return
-        if tag == "span":
-            self.capture = None
-        if tag == "div":
-            self.item_depth -= 1
-            if self.item_depth <= 0:
-                item = self.current
-                self.current = None
-                item["artist"] = re.sub(r"\s+", " ", "".join(item.pop("artist_parts", []))).strip(" ,")
-                self.items.append(item)
-
-
 def ligaudio_duration(value: str) -> int:
     text = str(value or "")
     clock = re.fullmatch(r"(\d+):(\d{1,2})", text)
@@ -195,6 +132,9 @@ def ligaudio_duration(value: str) -> int:
     return 0
 
 
+_ligaudio_browser_lock = asyncio.Semaphore(1)
+
+
 @app.get("/ligaudio/search")
 async def ligaudio_search(q: str, limit: int = 24):
     query = q.strip()
@@ -202,36 +142,51 @@ async def ligaudio_search(q: str, limit: int = 24):
         return {"success": True, "count": 0, "songs": []}
     limit = min(50, max(1, limit))
     url = f"{LIGAUDIO_BASE}/mp3/{quote(query, safe='')}"
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=25,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
-                "Referer": "https://web.ligaudio.ru/",
-            },
-        ) as client:
-            await client.get(f"{LIGAUDIO_BASE}/")
-            response = await client.get(url)
-    except httpx.HTTPError as error:
-        raise HTTPException(502, "Ligaudio search unavailable") from error
-    if response.status_code == 404:
-        return {"success": True, "count": 0, "songs": []}
-    if not response.is_success:
-        raise HTTPException(502, f"Ligaudio returned HTTP {response.status_code}")
 
-    parser = LigaudioParser()
-    parser.feed(response.text)
+    try:
+        async with _ligaudio_browser_lock:
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"],
+                )
+                try:
+                    page = await browser.new_page(locale="ru-RU")
+                    await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+                    await page.locator(".item").first.wait_for(timeout=30_000)
+                    rows = await page.locator(".item").evaluate_all(
+                        """items => items.map(item => {
+                            const play = item.querySelector('a.play');
+                            const download = item.querySelector('a.down');
+                            return {
+                                id: item.id || '',
+                                title: item.querySelector('[itemprop="name"]')?.textContent?.trim() || '',
+                                artist: item.querySelector('.autor')?.textContent?.trim() || '',
+                                duration: item.querySelector('.d')?.textContent?.trim()
+                                    || item.querySelector('[itemprop="duration"]')?.getAttribute('content') || '',
+                                cover: item.querySelector('img')?.getAttribute('src') || '',
+                                stream: play?.getAttribute('data-audio') || '',
+                                download: download?.getAttribute('href') || ''
+                            };
+                        })"""
+                    )
+                    page_url = page.url
+                finally:
+                    await browser.close()
+    except Exception as error:
+        raise HTTPException(
+            502,
+            "Ligaudio browser could not load the results. " + str(error)[:240],
+        ) from error
+
     songs = []
     seen = set()
-    for item in parser.items:
-        media = item.get("url") or ""
+    for item in rows:
+        media = item.get("download") or ""
         title = item.get("title", "").strip()
         if not media or not title:
             continue
-        media_url = urljoin(str(response.url), media)
+        media_url = urljoin(page_url, media)
         if media_url in seen:
             continue
         seen.add(media_url)
@@ -240,7 +195,7 @@ async def ligaudio_search(q: str, limit: int = 24):
             "title": title,
             "artist": item.get("artist") or "Ligaudio",
             "seconds": ligaudio_duration(item.get("duration")),
-            "cover": urljoin(str(response.url), item.get("cover") or ""),
+            "cover": urljoin(page_url, item.get("cover") or ""),
             "stream": media_url,
             "download": media_url,
             "link": url,
