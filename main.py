@@ -2,7 +2,8 @@ import asyncio
 import json
 import os
 import re
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
+from html.parser import HTMLParser
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -19,6 +20,7 @@ ALLOWED_HOSTS = {
     "plc1.hitmos.fm",
     "dw1.hitmos.fm",
     "pl1.hitmos.fm",
+    "storage.lightaudio.ru",
 }
 
 DEFAULT_CORS_ORIGINS = "https://talodao05.github.io,http://localhost:8000,http://127.0.0.1:8000"
@@ -40,6 +42,7 @@ app.add_middleware(
 _NEXT_PUSH = re.compile(r"self\.__next_f\.push\(")
 _TRACK_OBJECT = re.compile(r'\{"id":\d+,')
 HITMOS_BASE = "https://rus.hitmos.fm"
+LIGAUDIO_BASE = "https://web.ligaudio.ru"
 
 
 @app.get("/")
@@ -116,6 +119,134 @@ async def hitmos_search(q: str, limit: int = 24):
     return {"success": True, "count": len(songs), "songs": songs}
 
 
+
+class LigaudioParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.items = []
+        self.current = None
+        self.item_depth = 0
+        self.capture = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = set((attrs.get("class") or "").split())
+        if tag == "div" and "item" in classes and self.current is None:
+            self.current = {
+                "id": attrs.get("id") or "",
+                "title": "",
+                "artist_parts": [],
+                "duration": "",
+                "cover": "",
+            }
+            self.item_depth = 1
+            return
+        if self.current is None:
+            return
+        if tag == "div":
+            self.item_depth += 1
+        if tag == "a" and "down" in classes:
+            self.current["url"] = attrs.get("href") or ""
+        elif tag == "img" and not self.current["cover"]:
+            self.current["cover"] = attrs.get("src") or ""
+        elif tag == "span" and attrs.get("itemprop") == "name":
+            self.capture = "title"
+        elif tag == "span" and "autor" in classes:
+            self.capture = "artist"
+        elif tag == "span" and "d" in classes:
+            self.capture = "duration"
+        elif tag == "meta" and attrs.get("itemprop") == "duration":
+            self.current["duration"] = attrs.get("content") or ""
+
+    def handle_data(self, data):
+        if self.current is None or not self.capture:
+            return
+        if self.capture == "artist":
+            self.current["artist_parts"].append(data)
+        elif self.capture == "title":
+            self.current["title"] += data
+        elif self.capture == "duration":
+            self.current["duration"] = data.strip()
+
+    def handle_endtag(self, tag):
+        if self.current is None:
+            self.capture = None
+            return
+        if tag == "span":
+            self.capture = None
+        if tag == "div":
+            self.item_depth -= 1
+            if self.item_depth <= 0:
+                item = self.current
+                self.current = None
+                item["artist"] = re.sub(r"\s+", " ", "".join(item.pop("artist_parts", []))).strip(" ,")
+                self.items.append(item)
+
+
+def ligaudio_duration(value: str) -> int:
+    text = str(value or "")
+    clock = re.fullmatch(r"(\d+):(\d{1,2})", text)
+    if clock:
+        return int(clock.group(1)) * 60 + int(clock.group(2))
+    iso = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", text)
+    if iso:
+        hours, minutes, seconds = (int(part or 0) for part in iso.groups())
+        return hours * 3600 + minutes * 60 + seconds
+    return 0
+
+
+@app.get("/ligaudio/search")
+async def ligaudio_search(q: str, limit: int = 24):
+    query = q.strip()
+    if len(query) < 2:
+        return {"success": True, "count": 0, "songs": []}
+    limit = min(50, max(1, limit))
+    url = f"{LIGAUDIO_BASE}/mp3/{quote(query, safe='')}"
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=25,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; MatthewMusic/1.0)",
+                "Referer": "https://web.ligaudio.ru/",
+            },
+        ) as client:
+            response = await client.get(url)
+    except httpx.HTTPError as error:
+        raise HTTPException(502, "Ligaudio search unavailable") from error
+    if response.status_code == 404:
+        return {"success": True, "count": 0, "songs": []}
+    if not response.is_success:
+        raise HTTPException(502, f"Ligaudio returned HTTP {response.status_code}")
+
+    parser = LigaudioParser()
+    parser.feed(response.text)
+    songs = []
+    seen = set()
+    for item in parser.items:
+        media = item.get("url") or ""
+        title = item.get("title", "").strip()
+        if not media or not title:
+            continue
+        media_url = urljoin(str(response.url), media)
+        if media_url in seen:
+            continue
+        seen.add(media_url)
+        songs.append({
+            "id": item.get("id") or media_url,
+            "title": title,
+            "artist": item.get("artist") or "Ligaudio",
+            "seconds": ligaudio_duration(item.get("duration")),
+            "cover": urljoin(str(response.url), item.get("cover") or ""),
+            "stream": media_url,
+            "download": media_url,
+            "link": url,
+        })
+        if len(songs) >= limit:
+            break
+    return {"success": True, "count": len(songs), "songs": songs}
+
+
 @app.get("/search")
 async def search(q: str, limit: int = 10):
     async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
@@ -132,12 +263,12 @@ async def stream(url: str, request: Request):
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
 
-    if parsed.scheme != "https" or host not in ALLOWED_HOSTS:
+    if parsed.scheme != "https" or not (host in ALLOWED_HOSTS or re.fullmatch(r"storage\d+\.lightaudio\.ru", host)):
         raise HTTPException(400, "Unsupported audio host")
 
     headers = {
         "User-Agent": "Mozilla/5.0",
-        "Referer": "https://rus.hitmos.fm/" if host.endswith("hitmos.fm") else "https://ru.hitmox.com/",
+        "Referer": "https://web.ligaudio.ru/" if "lightaudio.ru" in host else ("https://rus.hitmos.fm/" if host.endswith("hitmos.fm") else "https://ru.hitmox.com/"),
     }
     if request.headers.get("range"):
         headers["Range"] = request.headers["range"]
