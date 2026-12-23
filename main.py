@@ -207,10 +207,13 @@ async def ligaudio_search(q: str, limit: int = 24):
             follow_redirects=True,
             timeout=25,
             headers={
-                "User-Agent": "Mozilla/5.0 (compatible; MatthewMusic/1.0)",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
                 "Referer": "https://web.ligaudio.ru/",
             },
         ) as client:
+            await client.get(f"{LIGAUDIO_BASE}/")
             response = await client.get(url)
     except httpx.HTTPError as error:
         raise HTTPException(502, "Ligaudio search unavailable") from error
