@@ -2,8 +2,6 @@ import asyncio
 import json
 import os
 import re
-import subprocess
-import sys
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
@@ -14,15 +12,6 @@ from fastapi.responses import StreamingResponse
 
 app = FastAPI()
 
-
-@app.on_event("startup")
-async def install_playwright_browser():
-    await asyncio.to_thread(
-        subprocess.run,
-        [sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"],
-        check=True,
-        timeout=240,
-    )
 
 ALLOWED_HOSTS = {
     "ru.hitmox.com",
