@@ -17,6 +17,8 @@ ALLOWED_HOSTS = {
     "s1.deliciouspeaches.com",
     "dwc1.hitmos.fm",
     "plc1.hitmos.fm",
+    "dw1.hitmos.fm",
+    "pl1.hitmos.fm",
 }
 
 DEFAULT_CORS_ORIGINS = "https://talodao05.github.io,http://localhost:8000,http://127.0.0.1:8000"
