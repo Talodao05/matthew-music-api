@@ -1,7 +1,7 @@
 import asyncio
 import os
 import time
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -156,6 +156,7 @@ async def soundcloud_stream(track_id: int, request: Request):
     token = await soundcloud_token()
     auth_headers = {"Authorization": f"OAuth {token}"}
     client = httpx.AsyncClient(timeout=25)
+    upstream = None
     try:
         track_response = await client.get(
             f"{SC_API}/tracks/{track_id}",
@@ -167,13 +168,18 @@ async def soundcloud_stream(track_id: int, request: Request):
         if not stream_url:
             raise HTTPException(403, "This SoundCloud track cannot be played here")
 
-        resolved = await client.get(
-            stream_url,
-            headers=auth_headers,
-            follow_redirects=True,
+        resolved = await client.send(
+            client.build_request("GET", stream_url, headers=auth_headers),
+            stream=True,
         )
-        if resolved.is_success and "json" in resolved.headers.get("content-type", ""):
-            transcodings = resolved.json().get("transcodings", [])
+        content_type = resolved.headers.get("content-type", "")
+        if 300 <= resolved.status_code < 400:
+            final_url = urljoin(str(resolved.url), resolved.headers.get("location", ""))
+            await resolved.aclose()
+        elif resolved.is_success and "json" in content_type:
+            body = await resolved.aread()
+            await resolved.aclose()
+            transcodings = httpx.Response(200, content=body).json().get("transcodings", [])
             progressive = next(
                 (
                     item for item in transcodings
@@ -189,18 +195,24 @@ async def soundcloud_stream(track_id: int, request: Request):
             )
             if not transcoding_response.is_success:
                 raise HTTPException(502, "SoundCloud stream resolution failed")
-            stream_url = transcoding_response.json().get("url")
-            if not stream_url:
+            final_url = transcoding_response.json().get("url")
+            if not final_url:
                 raise HTTPException(502, "SoundCloud returned no audio URL")
         elif resolved.is_success:
-            stream_url = str(resolved.url)
+            upstream = resolved
+            final_url = ""
+        else:
+            await resolved.aclose()
+            raise HTTPException(502, "SoundCloud stream resolution failed")
 
-        range_header = request.headers.get("range")
-        stream_headers = {"Range": range_header} if range_header else {}
-        upstream = await client.send(
-            client.build_request("GET", stream_url, headers=stream_headers),
-            stream=True,
-        )
+        if upstream is None:
+            range_header = request.headers.get("range")
+            stream_headers = {"Range": range_header} if range_header else {}
+            upstream = await client.send(
+                client.build_request("GET", final_url, headers=stream_headers),
+                stream=True,
+                follow_redirects=True,
+            )
         if upstream.status_code not in (200, 206):
             await upstream.aclose()
             raise HTTPException(502, "SoundCloud audio stream failed")
@@ -226,9 +238,13 @@ async def soundcloud_stream(track_id: int, request: Request):
             headers=response_headers,
         )
     except HTTPException:
+        if upstream is not None:
+            await upstream.aclose()
         await client.aclose()
         raise
     except httpx.HTTPError as error:
+        if upstream is not None:
+            await upstream.aclose()
         await client.aclose()
         raise HTTPException(502, "SoundCloud stream unavailable") from error
 
