@@ -4,7 +4,6 @@ import os
 import re
 import subprocess
 import sys
-from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
@@ -18,12 +17,9 @@ app = FastAPI()
 
 @app.on_event("startup")
 async def install_playwright_browser():
-    async with async_playwright() as playwright:
-        if Path(playwright.chromium.executable_path).exists():
-            return
     await asyncio.to_thread(
         subprocess.run,
-        [sys.executable, "-m", "playwright", "install", "chromium"],
+        [sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"],
         check=True,
         timeout=240,
     )
