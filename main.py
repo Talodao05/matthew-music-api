@@ -2,6 +2,9 @@ import asyncio
 import json
 import os
 import re
+import subprocess
+import sys
+from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
@@ -11,6 +14,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
 app = FastAPI()
+
+
+@app.on_event("startup")
+async def install_playwright_browser():
+    async with async_playwright() as playwright:
+        if Path(playwright.chromium.executable_path).exists():
+            return
+    await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "playwright", "install", "chromium"],
+        check=True,
+        timeout=240,
+    )
 
 ALLOWED_HOSTS = {
     "ru.hitmox.com",
